@@ -191,6 +191,50 @@ static int obmf_i2c_do_request(struct obmf_channel *ch,
 	return rv;
 }
 
+/*
+ * Send a pre-built SMBus Block Write Read request
+ * and unpack the count-prefixed block response into @rd_msg.
+ */
+static int obmf_i2c_do_block_read(struct obmf_channel *ch,
+				  const u8 *req, int req_len,
+				  struct i2c_msg *rd_msg, bool want_pec)
+{
+	struct obmf_device *odev = ch->odev;
+	u8 resp[OBMF_I2C_RESP_HDR_SIZE + OBMF_I2C_MAX_XFER_LEN];
+	u16 actual_rd;
+	u8 blen;
+	int rv;
+
+	mutex_lock(&ch->lock);
+	rv = obmf_send_request(odev, ch,
+			       req, req_len, resp, sizeof(resp),
+			       OBMF_DEFAULT_TIMEOUT_MS);
+	mutex_unlock(&ch->lock);
+	if (rv < 0)
+		return rv;
+
+	actual_rd = get_unaligned_le16(&resp[OBMF_I2C_RESP_RDLEN_OFF]);
+	if (actual_rd < 1 || rv < OBMF_I2C_RESP_HDR_SIZE + actual_rd) {
+		dev_dbg(&odev->intf->dev,
+			"ch%u: malformed SMBus block read response (%u bytes)\n",
+			ch->channel_id, actual_rd);
+		return -EIO;
+	}
+
+	blen = resp[OBMF_I2C_RESP_HDR_SIZE];
+	if (blen > I2C_SMBUS_BLOCK_MAX ||
+	    actual_rd != 1U + blen + (want_pec ? 1 : 0)) {
+		dev_dbg(&odev->intf->dev,
+			"ch%u: invalid SMBus block length %u (resp len %u, pec=%d)\n",
+			ch->channel_id, blen, actual_rd, want_pec);
+		return -EPROTO;
+	}
+
+	memcpy(rd_msg->buf, resp + OBMF_I2C_RESP_HDR_SIZE, actual_rd);
+	rd_msg->len = actual_rd;
+	return rv;
+}
+
 static int obmf_i2c_xfer(struct i2c_adapter *adap,
 			 struct i2c_msg *msgs, int num)
 {
@@ -200,16 +244,32 @@ static int obmf_i2c_xfer(struct i2c_adapter *adap,
 	int i, rv;
 
 	/*
-	 * Optimise write-then-read into a single SMBus Write Read request
-	 * (cmd=3, OBMF-ICP §4.6.1) when both messages share the same address.
-	 * This saves one full USB round-trip compared to separate Write + Read.
-	 * Message lengths are already bounded by obmf_i2c_quirks.
+	 * Write-then-read combos targeting the same address are folded into
+	 * a single OBMF request instead of two separate Write + Read
+	 * round-trips.  Message lengths are already bounded by obmf_i2c_quirks.
 	 */
 	if (num == 2 &&
 	    !(msgs[0].flags & I2C_M_RD) &&
 	      (msgs[1].flags & I2C_M_RD) &&
 	    msgs[0].addr == msgs[1].addr &&
 	    msgs[0].len > 0 && msgs[1].len > 0) {
+		/*
+		 * SMBus Block Read / Block Write-Block Read Process Call
+		 */
+		if (msgs[1].flags & I2C_M_RECV_LEN) {
+			bool want_pec = msgs[1].len > 1;
+
+			req[0] = OBMF_I2C_CMD_SMBUS_BLOCK_READ; /* bit[7]=0: send STOP */
+			req[1] = msgs[0].addr;
+			put_unaligned_le16(want_pec ? 1 : 0, &req[2]);
+			memcpy(&req[OBMF_I2C_REQ_HDR_SIZE], msgs[0].buf, msgs[0].len);
+
+			rv = obmf_i2c_do_block_read(ch, req,
+						    OBMF_I2C_REQ_HDR_SIZE + msgs[0].len,
+						    &msgs[1], want_pec);
+			return rv < 0 ? rv : num;
+		}
+
 		req[0] = OBMF_I2C_CMD_SMBUS_WRITE_READ; /* bit[7]=0: send STOP */
 		req[1] = msgs[0].addr;
 		put_unaligned_le16(msgs[1].len, &req[2]);
@@ -256,7 +316,7 @@ static int obmf_i2c_xfer(struct i2c_adapter *adap,
 
 static u32 obmf_i2c_func(struct i2c_adapter *adap)
 {
-	u32 f = I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL;
+	u32 f = I2C_FUNC_I2C | I2C_FUNC_SMBUS_EMUL_ALL;
 
 #if IS_ENABLED(CONFIG_I2C_SLAVE)
 	f |= I2C_FUNC_SLAVE;
