@@ -2455,6 +2455,9 @@ static void i3c_master_attach_boardinfo(struct i3c_dev_desc *i3cdev)
 
 		i3cdev->boardinfo = i3cboardinfo;
 		i3cdev->info.static_addr = i3cboardinfo->static_addr;
+		if (i3cboardinfo->max_read_turnaround)
+			i3cdev->info.max_read_turnaround =
+				i3cboardinfo->max_read_turnaround;
 		return;
 	}
 }
