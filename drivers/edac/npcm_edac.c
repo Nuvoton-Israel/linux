@@ -3,6 +3,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/iopoll.h>
+#include <linux/mm.h>
 #include <linux/of_device.h>
 #include <linux/regmap.h>
 #include "edac_module.h"
@@ -41,6 +42,9 @@ static struct regmap *npcm_regmap;
 struct npcm_platform_data {
 	/* chip serials */
 	int chip;
+
+	/* size in bytes of the data word protected by one ECC check code */
+	u32 ecc_grain;
 
 	/* memory controller registers */
 	u32 ctl_ecc_en;
@@ -341,7 +345,9 @@ static int edac_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct edac_mc_layer layers[1];
 	struct mem_ctl_info *mci;
+	struct dimm_info *dimm;
 	struct priv_data *priv;
+	struct sysinfo info;
 	void __iomem *reg;
 	u32 val;
 	int rc;
@@ -391,6 +397,13 @@ static int edac_probe(struct platform_device *pdev)
 	mci->mod_name = EDAC_MOD_NAME;
 	mci->ctl_page_to_phys = NULL;
 
+	si_meminfo(&info);
+	dimm = edac_get_dimm(mci, 0, 0, 0);
+	dimm->nr_pages = info.totalram;
+	dimm->grain = pdata->ecc_grain;
+	dimm->mtype = MEM_DDR4;
+	dimm->edac_mode = EDAC_SECDED;
+
 	rc = setup_irq(mci, pdev);
 	if (rc)
 		goto free_edac_mc;
@@ -431,6 +444,7 @@ static int edac_remove(struct platform_device *pdev)
 
 static const struct npcm_platform_data npcm750_edac = {
 	.chip				= NPCM7XX_CHIP,
+	.ecc_grain			= 4,
 
 	/* memory controller registers */
 	.ctl_ecc_en			= 0x174,
@@ -465,6 +479,7 @@ static const struct npcm_platform_data npcm750_edac = {
 
 static const struct npcm_platform_data npcm845_edac = {
 	.chip =				NPCM8XX_CHIP,
+	.ecc_grain			= 8,
 
 	/* memory controller registers */
 	.ctl_ecc_en			= 0x16c,
