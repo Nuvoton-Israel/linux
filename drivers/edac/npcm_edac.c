@@ -214,47 +214,59 @@ static ssize_t force_ecc_error(struct file *file, const char __user *data,
 		    "force an ECC error, type = %d, location = %d, bit = %d\n",
 		    priv->error_type, priv->location, priv->bit);
 
-	/* ensure no pending writes */
-	ret = regmap_read_poll_timeout(npcm_regmap, pdata->ctl_controller_busy,
-				       val, !(val & pdata->controller_busy_mask),
-				       1000, 10000);
-	if (ret) {
-		edac_printk(KERN_INFO, EDAC_MOD_NAME,
-			    "wait pending writes timeout\n");
-		return count;
+	if (priv->error_type == ERROR_TYPE_CORRECTABLE) {
+		if (priv->location == ERROR_LOCATION_DATA) {
+			if (priv->bit > ERROR_BIT_DATA_MAX) {
+				edac_printk(KERN_ERR, EDAC_MOD_NAME,
+					    "data bit should not exceed %d (%d)\n",
+					    ERROR_BIT_DATA_MAX, priv->bit);
+				return -EINVAL;
+			}
+			syndrome = data_synd[priv->bit];
+		} else if (priv->location == ERROR_LOCATION_CHECKCODE) {
+			if (priv->bit > ERROR_BIT_CHECKCODE_MAX) {
+				edac_printk(KERN_ERR, EDAC_MOD_NAME,
+					    "checkcode bit should not exceed %d (%d)\n",
+					    ERROR_BIT_CHECKCODE_MAX, priv->bit);
+				return -EINVAL;
+			}
+			syndrome = 1 << priv->bit;
+		} else {
+			edac_printk(KERN_ERR, EDAC_MOD_NAME,
+				    "invalid location %d\n", priv->location);
+			return -EINVAL;
+		}
+	} else if (priv->error_type == ERROR_TYPE_UNCORRECTABLE) {
+		syndrome = UE_SYNDROME;
+	} else {
+		edac_printk(KERN_ERR, EDAC_MOD_NAME,
+			    "invalid error type %d\n", priv->error_type);
+		return -EINVAL;
 	}
 
-	regmap_read(npcm_regmap, pdata->ctl_xor_check_bits, &val);
-	val &= ~pdata->xor_check_bits_mask;
+	/*
+	 * Ensure no pending writes. CONTROLLER_BUSY covers outstanding
+	 * transactions on all ports, and other bus masters keep the controller
+	 * busy most of the time, so poll with a short interval to catch an
+	 * idle window.
+	 */
+	ret = regmap_read_poll_timeout_atomic(npcm_regmap,
+					      pdata->ctl_controller_busy, val,
+					      !(val & pdata->controller_busy_mask),
+					      1, 10000);
+	if (ret) {
+		edac_printk(KERN_ERR, EDAC_MOD_NAME,
+			    "wait pending writes timeout\n");
+		return -EBUSY;
+	}
 
 	/* write syndrome to XOR_CHECK_BITS */
-	if (priv->error_type == ERROR_TYPE_CORRECTABLE) {
-		if (priv->location == ERROR_LOCATION_DATA &&
-		    priv->bit > ERROR_BIT_DATA_MAX) {
-			edac_printk(KERN_INFO, EDAC_MOD_NAME,
-				    "data bit should not exceed %d (%d)\n",
-				    ERROR_BIT_DATA_MAX, priv->bit);
-			return count;
-		}
-
-		if (priv->location == ERROR_LOCATION_CHECKCODE &&
-		    priv->bit > ERROR_BIT_CHECKCODE_MAX) {
-			edac_printk(KERN_INFO, EDAC_MOD_NAME,
-				    "checkcode bit should not exceed %d (%d)\n",
-				    ERROR_BIT_CHECKCODE_MAX, priv->bit);
-			return count;
-		}
-
-		syndrome = priv->location ? 1 << priv->bit
-					  : data_synd[priv->bit];
-
-		regmap_write(npcm_regmap, pdata->ctl_xor_check_bits,
-			     val | (syndrome << pdata->xor_check_bits_shift) |
-			     pdata->writeback_en_mask);
-	} else if (priv->error_type == ERROR_TYPE_UNCORRECTABLE) {
-		regmap_write(npcm_regmap, pdata->ctl_xor_check_bits,
-			     val | (UE_SYNDROME << pdata->xor_check_bits_shift));
-	}
+	regmap_read(npcm_regmap, pdata->ctl_xor_check_bits, &val);
+	val &= ~pdata->xor_check_bits_mask;
+	val |= syndrome << pdata->xor_check_bits_shift;
+	if (priv->error_type == ERROR_TYPE_CORRECTABLE)
+		val |= pdata->writeback_en_mask;
+	regmap_write(npcm_regmap, pdata->ctl_xor_check_bits, val);
 
 	/* force write check */
 	regmap_update_bits(npcm_regmap, pdata->ctl_xor_check_bits,
