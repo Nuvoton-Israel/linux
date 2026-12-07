@@ -1477,6 +1477,7 @@ static int svc_i3c_master_xfer(struct svc_i3c_master *master,
 			       u32 max_rd_turn)
 {
 	int retry = repeat_start ? 1 : 2;
+	bool no_data = !xfer_len;
 	ktime_t timeout;
 	u32 reg;
 	int ret;
@@ -1584,12 +1585,15 @@ static int svc_i3c_master_xfer(struct svc_i3c_master *master,
 	if (rnw)
 		*actual_len = ret;
 
-	ret = readl_poll_timeout(master->regs + SVC_I3C_MSTATUS, reg,
-				 SVC_I3C_MSTATUS_COMPLETE(reg), 0, 1000);
-	if (ret)
-		goto emit_stop;
+	/* A zero-length transfer does not generate the COMPLETE status */
+	if (!no_data) {
+		ret = readl_poll_timeout(master->regs + SVC_I3C_MSTATUS, reg,
+					 SVC_I3C_MSTATUS_COMPLETE(reg), 0, 1000);
+		if (ret)
+			goto emit_stop;
 
-	writel(SVC_I3C_MINT_COMPLETE, master->regs + SVC_I3C_MSTATUS);
+		writel(SVC_I3C_MINT_COMPLETE, master->regs + SVC_I3C_MSTATUS);
+	}
 
 	if (!continued) {
 		svc_i3c_master_emit_stop(master);
