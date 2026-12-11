@@ -1222,8 +1222,13 @@ static int svc_i3c_master_do_daa_locked(struct svc_i3c_master *master,
 				break;
 			continue;
 		} else if (SVC_I3C_MSTATUS_MCTRLDONE(reg)) {
-			if (SVC_I3C_MSTATUS_STATE_IDLE(reg) &&
+			if ((SVC_I3C_MSTATUS_STATE_IDLE(reg) ||
+			     SVC_I3C_MSTATUS_STATE_SLVREQ(reg)) &&
 			    SVC_I3C_MSTATUS_COMPLETE(reg)) {
+				/*
+				 * Sometimes the controller state is SLVREQ after
+				 * DAA request completed, treat it as normal end.
+				 */
 				/*
 				 * All devices received and acked they dynamic
 				 * address, this is the natural end of the DAA
