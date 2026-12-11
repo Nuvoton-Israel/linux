@@ -84,7 +84,7 @@ static int i2c_slave_mqueue_callback(struct i2c_client *client,
 
 static ssize_t i2c_slave_mqueue_bin_read(struct file *filp,
 					 struct kobject *kobj,
-					 struct bin_attribute *attr,
+					 const struct bin_attribute *attr,
 					 char *buf, loff_t pos, size_t count)
 {
 	struct mq_queue *mq;
@@ -121,7 +121,6 @@ static ssize_t i2c_slave_mqueue_bin_read(struct file *filp,
 static int i2c_slave_mqueue_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	const struct i2c_device_id *id = i2c_client_get_device_id(client);
 	struct mq_queue *mq;
 	int ret, i;
 	void *buf;

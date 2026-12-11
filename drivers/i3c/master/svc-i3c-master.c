@@ -735,12 +735,15 @@ static void svc_i3c_master_ibi_isr(struct svc_i3c_master *master)
 		break;
 	case SVC_I3C_MSTATUS_IBITYPE_MASTER_REQUEST:
 		svc_i3c_master_emit_stop(master);
+
 		/*
-		 * When SDA is held low, it can cause a false Master Read (MR) event.
-		 * After emitting a STOP condition, the SLVSTART status is set again.
-		 * Clear SLVSTART to prevent another false interrupt from being triggered.
+		 * If a target gets stuck holding SDA low, the controller reports a MR.
+		 * On NPCM845, emitting STOP may spuriously set SLVSTART, retriggering
+		 * the interrupt and re-entering MR handling, leading to an IRQ storm.
+		 * Clear SLVSTART after STOP to break the loop.
 		 */
-		writel(SVC_I3C_MINT_SLVSTART, master->regs + SVC_I3C_MSTATUS);
+		if (svc_has_quirk(master, SVC_I3C_QUIRK_FALSE_SLVSTART))
+			writel(SVC_I3C_MINT_SLVSTART, master->regs + SVC_I3C_MSTATUS);
 		break;
 	default:
 		break;
@@ -761,9 +764,9 @@ static irqreturn_t svc_i3c_master_irq_handler(int irq, void *dev_id)
 
 	if (svc_has_quirk(master, SVC_I3C_QUIRK_FALSE_SLVSTART)) {
 		/*
-		 * A valid event may be missed if it occurs between the status
-		 * read and clear. Re-read the status register to retrieve the
-		 * latest state.
+		 * Re-read MSTATUS to obtain the latest state and avoid
+		 * missing an IBI that arrives after MSTATUS is latched
+		 * but before SLVSTART is cleared.
 		 */
 		active = readl(master->regs + SVC_I3C_MSTATUS);
 
