@@ -353,6 +353,8 @@ struct i3c_hub {
 	struct mutex lock;
 	/* Sequential execution of IBI handler*/
 	struct mutex ibi_lock;
+	/* All target ports share the register protection code. */
+	struct mutex reset_lock;
 };
 
 /* List of i3c_hub devices */
@@ -1530,13 +1532,15 @@ static int i3c_hub_get_target_bus_stat(struct i3c_hub *hub, int port_id, u8 *scl
 static int i3c_hub_reset_smbus_agent(struct smbus_agent *agent, int level)
 {
 	struct i3c_hub *hub = agent->hub;
-	int ret;
+	int ret, err;
 	struct i3c_hub_agent_tx_hdr hdr = { 0 };
 	int i;
 	u8 scl_stat, sda_stat;
 
-	/* Unlock register access */
-	regmap_write(hub->regmap, I3C_HUB_PROTECTION_CODE, REGISTERS_UNLOCK_CODE);
+	mutex_lock(&hub->reset_lock);
+	ret = regmap_write(hub->regmap, I3C_HUB_PROTECTION_CODE, REGISTERS_UNLOCK_CODE);
+	if (ret)
+		goto relock;
 
 	ret = regmap_clear_bits(hub->regmap, I3C_HUB_TP_IBI_CONF, BIT(agent->port_id));
 	if (ret)
@@ -1554,7 +1558,8 @@ static int i3c_hub_reset_smbus_agent(struct smbus_agent *agent, int level)
 	if (ret) {
 		dev_warn(&hub->i3cdev->dev, "TP[%d]: SMbus Agent reset(0) failed (%d)\n",
 			 agent->port_id, ret);
-		ret = -EBUSY;
+		if (ret > 0)
+			ret = -EBUSY;
 		goto reset_exit;
 	}
 
@@ -1568,12 +1573,13 @@ static int i3c_hub_reset_smbus_agent(struct smbus_agent *agent, int level)
 
 	ret = i3c_hub_get_target_bus_stat(hub, agent->port_id, &scl_stat, &sda_stat);
 	if (ret)
-		return ret;
+		goto reset_exit;
 	if (scl_stat == 0) {
 		dev_warn(&hub->i3cdev->dev,
 			 "TP[%d], SMBus Agent reset(1) aborted: bus busy: SCL=%d, SDA=%d\n",
 			 agent->port_id, scl_stat, sda_stat);
-		return -EBUSY;
+		ret = -EBUSY;
+		goto reset_exit;
 	}
 
 	ret = regmap_write(hub->regmap,
@@ -1611,20 +1617,29 @@ static int i3c_hub_reset_smbus_agent(struct smbus_agent *agent, int level)
 	} else {
 		dev_warn(&hub->i3cdev->dev, "TP[%d] SMBus Agent reset(1) failed (%d, %d)\n",
 			 agent->port_id, ret, i);
-		ret = 0;
+		if (!ret)
+			ret = -ETIMEDOUT;
 	}
 
 reset_exit:
-	if (ret)
-		dev_err(&hub->i3cdev->dev, "Failed to reset smbus agent:%d\n", ret);
-
-	ret = regmap_write(hub->regmap,
+	err = regmap_write(hub->regmap,
 			   HUB_REG_TP_SMBUS_AGNT_STS(agent->port_id),
 			   HUB_REG_AGENT_CNTRL_STATUS_FINISH);
-	ret = regmap_set_bits(hub->regmap, I3C_HUB_TP_IBI_CONF, BIT(agent->port_id));
+	if (!ret)
+		ret = err;
 
-	/* Lock register access */
-	regmap_write(hub->regmap, I3C_HUB_PROTECTION_CODE, REGISTERS_LOCK_CODE);
+	err = regmap_set_bits(hub->regmap, I3C_HUB_TP_IBI_CONF, BIT(agent->port_id));
+	if (!ret)
+		ret = err;
+
+relock:
+	err = regmap_write(hub->regmap, I3C_HUB_PROTECTION_CODE, REGISTERS_LOCK_CODE);
+	mutex_unlock(&hub->reset_lock);
+	if (!ret)
+		ret = err;
+	if (ret)
+		dev_err(&hub->i3cdev->dev, "TP[%d] SMBus agent reset failed: %d\n",
+			agent->port_id, ret);
 
 	return ret;
 }
@@ -2348,6 +2363,7 @@ static int i3c_hub_probe(struct i3c_device *i3cdev)
 
 	mutex_init(&priv->lock);
 	mutex_init(&priv->ibi_lock);
+	mutex_init(&priv->reset_lock);
 	spin_lock_init(&priv->smbus_agent_polling_lock);
 	INIT_WORK(&priv->smbus_agent_polling_work,
 		  i3c_hub_smbus_agent_polling_work);
