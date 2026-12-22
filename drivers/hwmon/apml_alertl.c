@@ -28,6 +28,13 @@
 #define RMI_STATUS_REG		0x2
 
 /*
+ * SBRMI::Status Alert_L async status (bit 3): set when ALERT_L is asserted for
+ * RAS/fatal events read from RAS status (0x4C). Write-1-to-clear here so
+ * ALERT_L deasserts.
+ */
+#define RAS_ALERT_ASYNC		BIT(3)
+
+/*
  * SB-TSI status (0x02): read-only, volatile.
  * TempHighAlert (bit 4) / TempLowAlert (bit 3) set on threshold crossings for
  * the required consecutive samples. Latched mode: cleared on read; comparator
@@ -35,12 +42,6 @@
  * consecutive samples.
  */
 #define TSI_STATUS_REG		0x02
-/*
- * SBRMI::Status Alert_L async status (bit 3): set when ALERT_L is asserted for
- * RAS/fatal events read from RAS status (0x4C). Write-1-to-clear here so
- * ALERT_L deasserts.
- */
-#define RAS_ALERT_ASYNC		BIT(3)
 #define TSI_STATUS_SHIFT	24
 
 #define ENVP_SRC_INDX		0
@@ -118,27 +119,32 @@ static int apml_alertl_get_device_identity(struct i2c_client *client,
 /*
  * apml_rmi_clear_alert_status - acknowledge a latched RAS alert in hardware
  *
- * Run promptly after any non-zero RAS_STATUS_REG read, before slow work such
- * as uevent allocation, so ALERT_L can deassert and the falling-edge ONESHOT
- * IRQ can see subsequent alerts. @addr is used for warning messages only.
+ * Write @status to RAS_STATUS_REG (set bits clear their latched alert state) and
+ * write 1 to SBRMI::Status bit 3 to deassert ALERT_L. @addr is for warnings only.
  */
 static int apml_rmi_clear_alert_status(struct apml_sbrmi_device *rmi,
 				       struct device *dev, unsigned int status,
 				       u8 addr)
 {
-	int ret;
+	int ret = 0;
+	int err;
 
 	mutex_lock(&rmi->lock);
-	ret = regmap_write(rmi->regmap, RAS_STATUS_REG, status);
-	if (ret) {
-		dev_warn(dev, "Failed to clear RAS status register (device: 0x%x): %d\n",
-			 addr, ret);
+	if (status) {
+		err = regmap_write(rmi->regmap, RAS_STATUS_REG, status);
+		if (err) {
+			dev_warn(dev, "Failed to clear RAS status register (device: 0x%x): %d\n",
+				 addr, err);
+			ret = err;
+		}
 	}
 
-	ret = regmap_write(rmi->regmap, RMI_STATUS_REG, RAS_ALERT_ASYNC);
-	if (ret) {
+	err = regmap_write(rmi->regmap, RMI_STATUS_REG, RAS_ALERT_ASYNC);
+	if (err) {
 		dev_warn(dev, "Failed to clear RMI status register (device: 0x%x): %d\n",
-			 addr, ret);
+			 addr, err);
+		if (!ret)
+			ret = err;
 	}
 	mutex_unlock(&rmi->lock);
 
@@ -147,59 +153,58 @@ static int apml_rmi_clear_alert_status(struct apml_sbrmi_device *rmi,
 
 static int handle_rmi_device_alert(struct apml_device_node *device_node, struct device *dev)
 {
+	struct apml_sbrmi_device *rmi = device_node->rmi_dev;
 	unsigned int status = 0;
-	int ret, bus_num, clear = 0;
+	int ret = 0, bus_num, err;
 	u8 addr = 0;
 	u64 pid;
+	bool uevent = false;
 
-	if (!device_node->rmi_dev || !device_node->rmi_dev->regmap) {
+	if (!rmi || !rmi->regmap) {
 		dev_warn(dev, "Invalid RMI device found\n");
 		return -EINVAL;
 	}
 
 	/* Protects individual device state and regmap transactions */
-	mutex_lock(&device_node->rmi_dev->lock);
+	mutex_lock(&rmi->lock);
 	/* Read RAS Status register */
 	ret = regmap_read(device_node->rmi_dev->regmap, RAS_STATUS_REG, &status);
 	mutex_unlock(&device_node->rmi_dev->lock);
-	if (ret)
-		return ret;
-
-	if (!status) {
-		/* No alert status - normal condition */
-		return 0;
-	}
-
-	ret = apml_alertl_get_device_identity(device_node->rmi_dev->client,
-					      device_node->rmi_dev->i3cdev,
-					      device_node->rmi_dev->dev_static_addr,
-					      &addr, &bus_num, &pid);
-	if (ret) {
-		dev_warn(dev, "RAS alert with invalid device identity (%d)\n",
-			 ret);
+	if (ret || !status)
 		goto out;
-	}
 
-	if (!addr) {
-		dev_warn(dev, "RAS alert with no assigned address\n");
+	ret = apml_alertl_get_device_identity(rmi->client, rmi->i3cdev,
+					      rmi->dev_static_addr,
+					      &addr, &bus_num, &pid);
+	if (ret || !addr) {
+		dev_warn(dev, "RAS alert with invalid device identity or no assigned address (%d)\n",
+			 ret);
 		ret = -EINVAL;
 		goto out;
 	}
 
-	/*
-	 * Clear latched RAS status before any slow uevent work so ALERT_L can
-	 * deassert promptly.
-	 */
-	clear = apml_rmi_clear_alert_status(device_node->rmi_dev, dev, status, addr);
-
-	ret = send_uevent(addr, bus_num, status, pid, dev);
-	if (ret) {
-		dev_info(dev, "Failed to send uevent for RAS alert (device: 0x%x, err: %d)\n",
-			 addr, ret);
-	}
+	/* Set uevent to notify userspace (do not set uevent on error paths). */
+	uevent = true;
 
 out:
-	return clear ? clear : ret;
+	/*
+	 * Clear latched RAS status before any slow uevent work so ALERT_L can
+	 * deassert promptly. regmap_read errors, PMFW-ready, and
+	 * identity failures only ack; validated alerts send uevent after ack.
+	 */
+	err = apml_rmi_clear_alert_status(rmi, dev, status, rmi->dev_static_addr);
+	if (err && !ret)
+		ret = err;
+
+	if (uevent) {
+		err = send_uevent(addr, bus_num, status, pid, dev);
+		if (err) {
+			dev_info(dev, "Failed to send uevent for RAS alert (device: 0x%x, err: %d)\n",
+				 addr, err);
+		}
+	}
+
+	return ret;
 }
 
 /* Handle TSI device alerts */
